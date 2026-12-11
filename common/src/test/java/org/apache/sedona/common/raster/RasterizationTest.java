@@ -31,10 +31,13 @@ import java.util.Random;
 import org.apache.sedona.common.Constructors;
 import org.apache.sedona.common.FunctionsGeoTools;
 import org.apache.sedona.common.raster.serde.Serde;
+import org.apache.sedona.common.utils.RasterUtils;
 import org.geotools.api.parameter.ParameterValueGroup;
 import org.geotools.api.referencing.FactoryException;
 import org.geotools.api.referencing.operation.TransformException;
 import org.geotools.coverage.grid.GridCoverage2D;
+import org.geotools.coverage.grid.GridCoverageFactory;
+import org.geotools.coverage.grid.GridGeometry2D;
 import org.geotools.coverage.processing.operation.Crop;
 import org.geotools.geometry.GeneralBounds;
 import org.geotools.geometry.jts.JTS;
@@ -1120,9 +1123,8 @@ public class RasterizationTest extends RasterTestBase {
     // - min) / cells, which is 0.10000000000000002 for six rows of 0.1 down from 0.7. From there y
     // = 0.3 is no longer on a row line, and the line that burned one row selects the row beside it.
     //
-    // The grid lines are those of the reference raster as it is stored. The raster made with the
-    // origin 0.1 and a pixel size of 0.1 reports 0.10000000000000002 then, and its grid lines are
-    // not doubles: a cropped output starts at the first double of the cell.
+    // The reference raster keeps its corner when it is stored, so its grid is the same before and
+    // after (#3584).
     Geometry line = wktReader.read("LINESTRING (1.2 0.3, 4.5 0.3)");
     double[][] grids = {{0.1, 0.1}, {0.7, -0.1}, {0.6, -0.1}, {0, 0.1}};
     for (double[] grid : grids) {
@@ -1197,40 +1199,30 @@ public class RasterizationTest extends RasterTestBase {
 
   @Test
   public void testOutputKeepsItsCellsWhenRastersAreSerialized() throws Exception {
-    // Spark serializes a raster that passes from one projection to the next, and the serializer
-    // keeps the cell-centre transform. The corner a raster reports is derived from that in floating
-    // point, as centre - scale / 2. An output has to report the same grid before and after, or the
-    // cells burned on it are not the cells the geometry selects there.
+    // Spark serializes a raster that passes from one projection to the next. An output has to
+    // report the same grid before and after, or the cells burned on it are not the cells the
+    // geometry selects there.
     //
     // Which rasters of a query have been serialized is the optimizer's choice: a raster made by a
     // function nested in the same expression has not been. So the cells have to be the same for a
-    // raster as it was made and for the raster read back, and both are located on the grid that
-    // is read back.
+    // raster as it was made and for the raster read back. The serializer keeps the corner (#3584),
+    // so both have the grid the raster was made with, also the rasters made with the corner 0.1 or
+    // -0.1 and a pixel size of 0.1 or -0.1, which used to report 0.10000000000000002 once stored.
     double[][] grids = {{0.1, 0.1}, {-0.1, -0.1}, {0.7, -0.1}, {0.6, -0.1}, {0, 0.1}};
     for (double[] grid : grids) {
-      // A line on a row line of the grid as it was made, two or three rows from the origin.
-      Geometry line =
-          wktReader.read(
-              grid[0] == -0.1
-                  ? "LINESTRING (1.2 -0.3, 4.5 -0.3)"
-                  : "LINESTRING (1.2 0.3, 4.5 0.3)");
+      // A line on a row line of the grid, two to four rows from the origin.
+      double lineY = grid[0] == -0.1 ? -0.3 : 0.3;
+      Geometry line = wktReader.read("LINESTRING (1.2 " + lineY + ", 4.5 " + lineY + ")");
       GridCoverage2D made =
           RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0, grid[0], 1, grid[1], 0, 0, 0);
       GridCoverage2D stored = serialized(made);
-      // Not every raster keeps its corner: the one made with origin 0.1 and pixel size 0.1 reports
-      // 0.10000000000000002 once stored. Its row line 2 is then 0.30000000000000002, and y = 0.3 is
-      // inside row 1. Row line 1 is 0.20000000000000002, which is not a double: a cropped output
-      // starting at the nearest double, 0.2, would have y = 0.3 on its own row line 1 and lose the
-      // row, so it starts at the first double after the line.
-      boolean keepsItsCorner = keepsItsGridWhenStored(made);
-      Assert.assertEquals(Math.abs(grid[0]) != 0.1, keepsItsCorner);
+      Assert.assertTrue(keepsItsGridWhenStored(made));
       for (boolean allTouched : new boolean[] {false, true}) {
         String label = Arrays.toString(grid) + " allTouched=" + allTouched;
         double[] burned = burn(line, stored, allTouched);
         Assert.assertEquals(label, 4, countBurned(burned));
-        // Row 1 where the line is inside a row of the stored grid, and the row after the line
-        // where it is on a row line.
-        int row = keepsItsCorner ? (int) Math.round((0.3 - grid[0]) / grid[1]) : 1;
+        // The row after the row line, in pixel order.
+        int row = (int) Math.round((lineY - grid[0]) / grid[1]);
         double[] expected = new double[36];
         Arrays.fill(expected, row * 6 + 1, row * 6 + 5, 1);
         Assert.assertArrayEquals(label, expected, burned, 0d);
@@ -1245,27 +1237,25 @@ public class RasterizationTest extends RasterTestBase {
       }
     }
 
-    // A cropped output starts on a grid line of the reference raster, and no stored raster has the
-    // corner 0.1 with a pixel size of 0.1: the output would report 0.10000000000000002 once stored,
-    // and the line on row line 2 of this raster would be before row line 1 of the output. With
-    // allTouched the window of this line starts on row line 1, at 0.1, so the output starts a row
-    // earlier.
+    // A cropped output starts on the grid line where the window of the geometry starts, also when
+    // that line is 0.1 with a pixel size of 0.1: the output keeps that corner when it is stored.
+    // With allTouched the window of this line starts on row line 1, at 0.1.
     GridCoverage2D fromZero =
         RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0, 0, 1, 0.1, 0, 0, 0);
     Geometry onRowLine2 = wktReader.read("LINESTRING (1.2 0.2, 4.5 0.2)");
     GridCoverage2D cropped =
         RasterConstructors.asRaster(onRowLine2, fromZero, "d", true, 1d, 0d, true);
     Assert.assertArrayEquals(
-        new double[] {1, 0, 4, 3, 1, 0.1}, Arrays.copyOf(RasterAccessors.metadata(cropped), 6), 0d);
+        new double[] {1, 0.1, 4, 2, 1, 0.1},
+        Arrays.copyOf(RasterAccessors.metadata(cropped), 6),
+        0d);
     Assert.assertTrue(keepsItsGridWhenStored(cropped));
-    // The line burns the last of the three rows.
-    double[] lastOfThreeRows = new double[12];
-    Arrays.fill(lastOfThreeRows, 8, 12, 1);
-    Assert.assertArrayEquals(lastOfThreeRows, MapAlgebra.bandAsArray(cropped, 1), 0d);
+    // The line burns the second of the two rows.
+    Assert.assertArrayEquals(
+        new double[] {0, 0, 0, 0, 1, 1, 1, 1}, MapAlgebra.bandAsArray(cropped, 1), 0d);
     Assert.assertEquals(1, assertOutputsKeepTheirCellsWhenSerialized(fromZero, onRowLine2, true));
 
-    // Without allTouched the window of that line is row 2 alone. It starts at 0.2, a corner that a
-    // stored raster can have.
+    // Without allTouched the window of that line is row 2 alone, which starts at 0.2.
     cropped = RasterConstructors.asRaster(onRowLine2, fromZero, "d", false, 1d, 0d, true);
     Assert.assertArrayEquals(
         new double[] {1, 0.2, 4, 1, 1, 0.1},
@@ -1274,15 +1264,15 @@ public class RasterizationTest extends RasterTestBase {
     Assert.assertTrue(keepsItsGridWhenStored(cropped));
     Assert.assertArrayEquals(new double[] {1, 1, 1, 1}, MapAlgebra.bandAsArray(cropped, 1), 0d);
     Assert.assertEquals(1, assertOutputsKeepTheirCellsWhenSerialized(fromZero, onRowLine2, false));
-    // The window of a line inside row 1 is that row, which starts at 0.1, so its output starts a
-    // row earlier as well and the line burns the second of two rows.
+    // The window of a line inside row 1 is that row, which starts at 0.1.
     Geometry inRow1 = wktReader.read("LINESTRING (1.2 0.15, 4.5 0.15)");
     cropped = RasterConstructors.asRaster(inRow1, fromZero, "d", false, 1d, 0d, true);
     Assert.assertArrayEquals(
-        new double[] {1, 0, 4, 2, 1, 0.1}, Arrays.copyOf(RasterAccessors.metadata(cropped), 6), 0d);
+        new double[] {1, 0.1, 4, 1, 1, 0.1},
+        Arrays.copyOf(RasterAccessors.metadata(cropped), 6),
+        0d);
     Assert.assertTrue(keepsItsGridWhenStored(cropped));
-    Assert.assertArrayEquals(
-        new double[] {0, 0, 0, 0, 1, 1, 1, 1}, MapAlgebra.bandAsArray(cropped, 1), 0d);
+    Assert.assertArrayEquals(new double[] {1, 1, 1, 1}, MapAlgebra.bandAsArray(cropped, 1), 0d);
     Assert.assertEquals(1, assertOutputsKeepTheirCellsWhenSerialized(fromZero, inRow1, false));
 
     // A column line is treated the same: 0.1 is the first column line after the origin here, and
@@ -1292,7 +1282,7 @@ public class RasterizationTest extends RasterTestBase {
     Geometry inColumn1 = wktReader.read("LINESTRING (0.15 1.5, 0.15 4.5)");
     cropped = RasterConstructors.asRaster(inColumn1, columns, "d", false, 1d, 0d, true);
     Assert.assertArrayEquals(
-        new double[] {0, 5, 2, 4, 0.1, -1},
+        new double[] {0.1, 5, 1, 4, 0.1, -1},
         Arrays.copyOf(RasterAccessors.metadata(cropped), 6),
         0d);
     Assert.assertTrue(keepsItsGridWhenStored(cropped));
@@ -1596,13 +1586,29 @@ public class RasterizationTest extends RasterTestBase {
     GridCoverage2D cropped = (GridCoverage2D) crop.doOperation(parameters, null);
     Assert.assertEquals(
         new java.awt.Rectangle(2, 2, 6, 6), cropped.getGridGeometry().getGridRange2D());
-    return cropped;
+    // GeoTools rebuilds the crop's grid from the cell centre, which can move the corner by one
+    // rounding error (#3584). Keep the source's corner, as the serializer does.
+    GridGeometry2D cropGrid = cropped.getGridGeometry();
+    GridGeometry2D keepsCorner =
+        RasterUtils.gridGeometry(
+            cropGrid.getGridRange2D(),
+            cropGrid.getGridToCRS2D(),
+            RasterUtils.cornerNotGivenByCentre(whole.getGridGeometry()),
+            cropGrid.getCoordinateReferenceSystem());
+    return new GridCoverageFactory()
+        .create(
+            cropped.getName(),
+            cropped.getRenderedImage(),
+            keepsCorner,
+            cropped.getSampleDimensions(),
+            null,
+            null);
   }
 
   @Test
-  public void testRasterThatDoesNotKeepItsCornerGivesTheSameOutputBeforeAndAfter()
-      throws Exception {
-    // None of these rasters reports the corner it was made with once it is serialized. Whatever is
+  public void testRasterWhoseCornerUsedToMoveGivesTheSameOutputBeforeAndAfter() throws Exception {
+    // Each of these rasters reported another corner once serialized, before the serializer kept
+    // the corner (#3584). Whatever is
     // rasterized on one of them as it was made has to come out as on the raster read back: the same
     // cells in an output of the same size, the same null, or the same rejection. That includes
     // polygons that reach beyond the raster, whose window ends on the raster's edge, and geometries
@@ -1625,7 +1631,7 @@ public class RasterizationTest extends RasterTestBase {
           RasterConstructors.makeEmptyRaster(
               1, "d", 6, 6, grid[0], grid[1], grid[2], grid[3], 0, 0, 0);
       GridCoverage2D stored = serialized(made);
-      Assert.assertFalse(Arrays.toString(grid), keepsItsGridWhenStored(made));
+      Assert.assertTrue(Arrays.toString(grid), keepsItsGridWhenStored(made));
       for (int i = 0; i < 150; i++) {
         Geometry geom;
         if (i % 3 == 0) {
@@ -1713,23 +1719,53 @@ public class RasterizationTest extends RasterTestBase {
   }
 
   @Test
-  public void testGeometryAtTheEdgeOfARasterThatDoesNotKeepItsCorner() throws Exception {
-    // Made with its left edge at 0.1, this raster reports 0.10000000000000002 once it has been
-    // serialized, and that is where its cells start whether it has been serialized or not. A point
-    // at 0.1 is on the convex hull of the raster as it was made, and beside its cells.
-    // RS_ZonalStats and RS_Clip tested the hull and then rasterized, and the rasterizer rejected
-    // the point with an exception that the lenient mode is there to avoid. The same call on the
-    // raster read back answered null.
+  public void testLineOnARowLineBurnsTheSameRowBeforeAndAfterSerialization() throws Exception {
+    // The example of #3584. Made with its corner at 0.1 and a pixel size of 0.1, the raster has
+    // y = 0.3 on its row line 2. The line on it burns row 2, and keeps burning row 2 once the
+    // raster has been serialized, because the raster keeps its corner.
+    Geometry line = wktReader.read("LINESTRING (1.2 0.3, 4.5 0.3)");
+    GridCoverage2D made = RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0, 0.1, 1, 0.1, 0, 0, 0);
+    GridCoverage2D stored = serialized(made);
+    Assert.assertEquals(0.1, RasterAccessors.getUpperLeftY(stored), 0d);
+    double[] row2 = new double[36];
+    Arrays.fill(row2, 2 * 6 + 1, 2 * 6 + 5, 1);
+    for (boolean allTouched : new boolean[] {false, true}) {
+      String label = "allTouched=" + allTouched;
+      Assert.assertArrayEquals(label, row2, burn(line, made, allTouched), 0d);
+      Assert.assertArrayEquals(label, row2, burn(line, stored, allTouched), 0d);
+      Assert.assertEquals(
+          label,
+          Double.valueOf(4),
+          RasterBandAccessors.getZonalStats(stored, line, 1, "count", allTouched, false));
+    }
+  }
+
+  @Test
+  public void testGeometryAtTheCornerARasterWasMadeWith() throws Exception {
+    // Made with its left edge at 0.1, this raster reported 0.10000000000000002 once serialized,
+    // and a point at 0.1 was in its first column before and outside it after (#3584). The raster
+    // keeps its corner now, and the point selects the same cell on both: row 1, column 0, the cell
+    // holding 6.
     GeometryFactory factory = new GeometryFactory();
     GridCoverage2D made =
         numbered(RasterConstructors.makeEmptyRaster(1, "d", 5, 5, 0.1, 5, 0.1, -1, 0, 0, 0));
     Assert.assertEquals(0.1, RasterAccessors.getUpperLeftX(made), 0d);
-    Assert.assertEquals(0.10000000000000002, RasterAccessors.getUpperLeftX(serialized(made)), 0d);
-    Geometry beside = factory.createPoint(new Coordinate(0.1, 3.5));
-    Assert.assertTrue(RasterPredicates.rsIntersects(made, beside));
-    Assert.assertFalse(RasterPredicates.rsIntersects(serialized(made), beside));
+    Assert.assertEquals(0.1, RasterAccessors.getUpperLeftX(serialized(made)), 0d);
+    Geometry onEdge = factory.createPoint(new Coordinate(0.1, 3.5));
+    assertSelectsOneCell(made, onEdge, 6, 5);
+    assertSelectsOneCell(serialized(made), onEdge, 6, 5);
+
+    // The corner used to move the other way as well: made with its left edge at 2, this raster
+    // reported 1.9999999999999998. The first cell of its third row holds 13.
+    GridCoverage2D other =
+        numbered(RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 2, 32, 0.1, -0.1, 0, 0, 0));
+    Assert.assertEquals(2, RasterAccessors.getUpperLeftX(serialized(other)), 0d);
+    Geometry atTwo = factory.createPoint(new Coordinate(2, 31.73));
+    Geometry beside = factory.createPoint(new Coordinate(1.9999999999999998, 31.73));
     String notIntersecting = "The provided geometry is not intersecting the raster.";
-    for (GridCoverage2D raster : new GridCoverage2D[] {made, serialized(made)}) {
+    for (GridCoverage2D raster : new GridCoverage2D[] {other, serialized(other)}) {
+      assertSelectsOneCell(raster, atTwo, 13, 12);
+      Assert.assertFalse(RasterPredicates.rsIntersects(raster, beside));
       for (boolean allTouched : new boolean[] {false, true}) {
         Assert.assertNull(
             RasterBandAccessors.getZonalStats(raster, beside, 1, "count", allTouched, false, true));
@@ -1758,37 +1794,38 @@ public class RasterizationTest extends RasterTestBase {
         Assert.assertTrue(rejected.getMessage(), rejected.getMessage().startsWith(notIntersecting));
       }
     }
+  }
 
-    // The corner can move the other way. Made with its left edge at 2, this raster reports
-    // 1.9999999999999998, so a point there is in its first column, and outside the convex hull of
-    // the raster as it was made. The functions rejected it on that test and counted it on the
-    // raster read back.
-    GridCoverage2D other =
-        numbered(RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 2, 32, 0.1, -0.1, 0, 0, 0));
-    Assert.assertEquals(1.9999999999999998, RasterAccessors.getUpperLeftX(serialized(other)), 0d);
-    Geometry inside = factory.createPoint(new Coordinate(1.9999999999999998, 31.73));
-    Assert.assertFalse(RasterPredicates.rsIntersects(other, inside));
-    Assert.assertTrue(RasterPredicates.rsIntersects(serialized(other), inside));
-    for (GridCoverage2D raster : new GridCoverage2D[] {other, serialized(other)}) {
-      // The first cell of the third row.
+  /**
+   * Asserts that a point selects the one cell holding the given value, at the given index of the
+   * band, through RS_ZonalStats, RS_Clip and RS_SetValues, with and without allTouched.
+   */
+  private static void assertSelectsOneCell(
+      GridCoverage2D raster, Geometry point, double value, int index) throws Exception {
+    Assert.assertTrue(RasterPredicates.rsIntersects(raster, point));
+    for (boolean allTouched : new boolean[] {false, true}) {
+      String label = point + " allTouched=" + allTouched;
       Assert.assertEquals(
-          13d,
-          RasterBandAccessors.getZonalStats(raster, inside, 1, "sum", false, false, false),
+          label,
+          value,
+          RasterBandAccessors.getZonalStats(raster, point, 1, "sum", allTouched, false, false),
           0d);
       Assert.assertEquals(
+          label,
           1d,
-          RasterBandAccessors.getZonalStats(raster, inside, 1, "count", false, false, true),
+          RasterBandAccessors.getZonalStats(raster, point, 1, "count", allTouched, false, true),
           0d);
       Assert.assertArrayEquals(
-          new double[] {13},
+          label,
+          new double[] {value},
           MapAlgebra.bandAsArray(
-              RasterBandEditors.clip(raster, 1, inside, false, -9999, true, false), 1),
+              RasterBandEditors.clip(raster, 1, point, allTouched, -9999, true, false), 1),
           0d);
       double[] set =
           MapAlgebra.bandAsArray(
-              PixelFunctionEditors.setValues(raster, 1, inside, 99, false, false), 1);
-      Assert.assertEquals(99d, set[12], 0d);
-      Assert.assertEquals(1, Arrays.stream(set).filter(value -> value == 99).count());
+              PixelFunctionEditors.setValues(raster, 1, point, 99, allTouched, false), 1);
+      Assert.assertEquals(label, 99d, set[index], 0d);
+      Assert.assertEquals(label, 1, Arrays.stream(set).filter(v -> v == 99).count());
     }
   }
 
@@ -1797,8 +1834,9 @@ public class RasterizationTest extends RasterTestBase {
       throws Exception {
     // A raster as it was made and the same raster read back are one raster at two steps of a
     // query, so RS_ZonalStats, RS_Clip and RS_SetValues have to give the same outcome on both: a
-    // value, null, or a rejection. None of these rasters reports the corner it was made with once
-    // it is serialized. The geometries are at the edges of the raster as it reads at either step
+    // value, null, or a rejection. Each of these rasters reported another corner once serialized,
+    // before the serializer kept the corner (#3584). The geometries are at the edges of the raster
+    // as it reads at either step
     // and at the doubles next to them: points, lines along the edges, and rectangles that share an
     // edge with the raster from inside and from outside.
     double[][] grids = {
@@ -1823,7 +1861,7 @@ public class RasterizationTest extends RasterTestBase {
               RasterConstructors.makeEmptyRaster(
                   1, "d", 6, 6, grid[0], grid[1], grid[2], grid[3], 0, 0, g % 2 == 0 ? 0 : 4326));
       GridCoverage2D stored = serialized(made);
-      Assert.assertFalse(Arrays.toString(grid), keepsItsGridWhenStored(made));
+      Assert.assertTrue(Arrays.toString(grid), keepsItsGridWhenStored(made));
       Envelope hull = GeometryFunctions.convexHull(made).getEnvelopeInternal();
       Envelope storedHull = GeometryFunctions.convexHull(stored).getEnvelopeInternal();
       double[] xs =
@@ -1890,7 +1928,7 @@ public class RasterizationTest extends RasterTestBase {
         }
       }
     }
-    Assert.assertTrue("outcomes compared: " + compared, compared > 7000);
+    Assert.assertTrue("outcomes compared: " + compared, compared > 6000);
     Assert.assertTrue("geometries beside the raster: " + nulls, nulls > 400);
     Assert.assertTrue("geometries on the raster: " + counted, counted > 400);
   }
@@ -1975,13 +2013,11 @@ public class RasterizationTest extends RasterTestBase {
   }
 
   @Test
-  public void testCellsAreLocatedFromTheCornerAStoredRasterReports() throws Exception {
-    // The rasterizer predicts the corner a raster reports once it is stored, and locates cells
-    // from it whether the raster has been stored or not. The prediction has to be what the
-    // serializer does, for corners and pixel sizes of any magnitude, and a raster made with a
-    // corner that was read back has to report it again.
+  public void testEveryCornerSurvivesTheSerializer() throws Exception {
+    // Cells are located from the corner a raster reports, so that corner must be the same before
+    // and after Spark stores the raster, for corners and pixel sizes of any magnitude. Rebuilt
+    // from the cell centre alone, more than 1000 of these corners moved (#3584).
     Random random = new Random(3584);
-    int moved = 0;
     for (int i = 0; i < 20000; i++) {
       double scaleX = randomMagnitude(random);
       double scaleY = (random.nextBoolean() ? -1 : 1) * randomMagnitude(random);
@@ -1991,16 +2027,9 @@ public class RasterizationTest extends RasterTestBase {
           RasterConstructors.makeEmptyRaster(1, "b", 2, 2, x, y, scaleX, scaleY, 0, 0, 0);
       double[] stored = RasterAccessors.metadata(serialized(made));
       String label = "corner " + x + ", " + y + " pixel size " + scaleX + ", " + scaleY;
-      Assert.assertEquals(label, stored[0], Rasterization.storedCorner(x, scaleX), 0d);
-      Assert.assertEquals(label, stored[1], Rasterization.storedCorner(y, scaleY), 0d);
-      Assert.assertEquals(label, stored[0], Rasterization.storedCorner(stored[0], scaleX), 0d);
-      Assert.assertEquals(label, stored[1], Rasterization.storedCorner(stored[1], scaleY), 0d);
-      if (stored[0] != x || stored[1] != y) {
-        moved++;
-      }
+      Assert.assertEquals(label, x, stored[0], 0d);
+      Assert.assertEquals(label, y, stored[1], 0d);
     }
-    // Far from rare when the pixel size is not small against the corner.
-    Assert.assertTrue("corners that moved: " + moved, moved > 1000);
   }
 
   /** A short decimal, a multiple of an arc second, or any double, over many orders of magnitude. */

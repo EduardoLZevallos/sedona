@@ -239,11 +239,9 @@ public class Rasterization {
       return null;
     }
 
-    // The geometry is burned within its window. The output can start a cell before it.
-    ReferencedEnvelope outputExtent =
-        useGeometryExtent ? startOnStorableLines(geomExtent, grid) : geomExtent;
+    // The geometry is burned within its window.
     RasterizationParams params =
-        calculateRasterizationParams(raster, output, grid, outputExtent, pixelType);
+        calculateRasterizationParams(raster, output, grid, geomExtent, pixelType);
 
     if (params.writableRaster != null) {
       fillBackground(params.writableRaster, backgroundValue);
@@ -268,11 +266,8 @@ public class Rasterization {
    * that returns early for a geometry outside the raster and rasterizes the others has to decide
    * that on this footprint. RS_ZonalStats, RS_SetValues and RS_Clip do so with {@link #reaches},
    * for the geometry that they have moved into the raster's CRS: no SRID says of a geometry that it
-   * is in a CRS without an EPSG code, which this test would need. The raster's convex hull is not
-   * the same rectangle before the raster is stored: for a raster made with the corner 0.1 and a
-   * pixel size of 0.1 the hull starts at 0.1 and the outline at 0.10000000000000002. A point at 0.1
-   * passed a test on the hull and was rejected by the rasterizer, and the same point on the same
-   * raster read back from a shuffle failed both.
+   * is in a CRS without an EPSG code, which this test would need. For a raster whose grid range
+   * starts at zero, the outline is the raster's convex hull.
    *
    * <p>The two are compared as {@link RasterPredicates#rsIntersects(GridCoverage2D, Geometry)}
    * compares them: as they are when the geometry is in the raster's CRS, which is then the test of
@@ -1297,19 +1292,9 @@ public class Rasterization {
   }
 
   /**
-   * The grid of the reference raster as cells are located on it: the origin and the pixel size
-   * every function reads from the raster once it has been stored, with the origin moved to the
-   * raster's first cell.
-   *
-   * <p><b>The stored origin.</b> Spark serializes a raster when it passes from one projection to
-   * the next, but not between two functions nested in one expression, and which of the two happens
-   * is the optimizer's choice. The serializer keeps the cell-centre transform, and the corner a
-   * raster reports afterwards is derived from it in floating point, see {@link #storedCorner}. That
-   * is not always the corner the raster was made with: a raster made with the corner 0.1 and a
-   * pixel size of 0.1 reports 0.10000000000000002. On the decimal values that decide which cell a
-   * coordinate is in, those are two grids. The coordinate 0.3 is on a row line of the first and
-   * inside a row of the second. Cells are located on the second whether the raster has been stored
-   * yet or not, so a geometry selects the same cells at every step of a query.
+   * The grid of the reference raster as cells are located on it: the origin and the pixel size the
+   * raster reports, with the origin moved to the raster's first cell. The serializer keeps the
+   * corner a raster reports, so this grid is the same before and after Spark serializes the raster.
    *
    * <p><b>The first cell.</b> The grid range of a raster does not have to start at zero. A GeoTools
    * crop keeps the grid-to-world transform of its source and starts its range at the first cell it
@@ -1350,7 +1335,7 @@ public class Rasterization {
     }
 
     private static BigDecimal firstLine(int firstCell, double scale, double corner) {
-      BigDecimal origin = BigDecimal.valueOf(storedCorner(corner, scale));
+      BigDecimal origin = BigDecimal.valueOf(corner);
       return firstCell == 0 ? origin : gridLine(firstCell, scale, origin).stripTrailingZeros();
     }
 
@@ -1376,29 +1361,16 @@ public class Rasterization {
   }
 
   /**
-   * The corner that a raster with the given corner and pixel size reports once it has been stored.
-   * The serializer keeps the cell centre, corner + scale / 2, and the corner is read back from it
-   * as centre - scale / 2, both rounded. A raster made with a corner that was read back this way
-   * reports that corner again: in binary floating point with rounding to nearest, adding a number,
-   * subtracting it and adding it again gives what the first addition gave, so the centre is the
-   * same one.
-   */
-  static double storedCorner(double corner, double scale) {
-    double half = scale / 2;
-    return (corner + half) - half;
-  }
-
-  /**
    * The grid of the output raster, which is the reference raster's grid: its pixel size, and an
    * origin on one of its grid lines.
    *
    * <p>An output at full extent takes the reference raster's grid geometry as it is, when its grid
-   * range starts at zero as the output's does. Stored, the two report the same origin, the one
-   * cells were located from, see {@link ReferenceGrid}. A cropped output starts a whole number of
-   * cells into the reference grid, and its origin is that grid line, computed in decimal as {@link
-   * GridLineWalker} and {@link #floorPixelIndex} read the grid. See {@link #startOnStorableLines}
-   * for the lines a cropped output starts on. The output for a reference raster whose grid range
-   * does not start at zero is placed like a cropped one, at the raster's first cell.
+   * range starts at zero as the output's does. A cropped output starts a whole number of cells into
+   * the reference grid, and its origin is that grid line, computed in decimal as {@link
+   * GridLineWalker} and {@link #floorPixelIndex} read the grid. It is built from that corner, and
+   * the serializer keeps the corner, so the output stays on the reference grid when Spark stores
+   * it. The output for a reference raster whose grid range does not start at zero is placed like a
+   * cropped one, at the raster's first cell.
    *
    * <p>When the reference raster's origin and pixel size are short decimals, so are its grid lines,
    * and the output's grid lines are the same numbers. Otherwise a grid line is not a double. The
@@ -1460,11 +1432,10 @@ public class Rasterization {
    * <p>With that double as its origin, the first grid line of a cropped output separates all
    * doubles exactly as the reference raster's grid line does. The double on the other side of the
    * line would itself be on the output's first grid line while it is before the line on the
-   * reference raster, and it is often a coordinate that matters. A raster that reports the corner
-   * 0.10000000000000002 for a pixel size of 0.1, as the one made with the corner 0.1 does once it
-   * is serialized, has its grid line 1 at 0.20000000000000002. The nearest double is 0.2, which
-   * lies before that line: as the origin it would put the coordinate 0.3 on the output's row line
-   * 1, while on this raster 0.3 is inside row 1.
+   * reference raster, and it is often a coordinate that matters. A raster with the corner
+   * 0.10000000000000002 and a pixel size of 0.1 has its grid line 1 at 0.20000000000000002. The
+   * nearest double is 0.2, which lies before that line: as the origin it would put the coordinate
+   * 0.3 on the output's row line 1, while on this raster 0.3 is inside row 1.
    */
   private static double firstCoordinateOfCell(long index, double scale, BigDecimal origin) {
     BigDecimal line = gridLine(index, scale, origin);
@@ -1477,67 +1448,6 @@ public class Rasterization {
       return Math.nextDown(nearest);
     }
     return nearest;
-  }
-
-  /**
-   * Moves the first column line and the first row line of a window, in the raster's own pixel
-   * order, back to lines that a stored raster can start on.
-   *
-   * <p>A cropped output starts on those two lines, and Spark serializes it when it passes from one
-   * projection to the next. The serializer keeps the cell-centre transform, and the corner a raster
-   * reports is derived from that in floating point, as centre - scale / 2. Not every corner comes
-   * out of that: for a pixel size of 0.1 the centres 0.15 and 0.15000000000000002 give the corners
-   * 0.09999999999999999 and 0.10000000000000002, and no centre gives 0.1. An output starting on
-   * such a line would report another origin once it is stored, and a segment lying on one of the
-   * reference raster's grid lines would then be beside the grid lines of the output. Whichever
-   * neighbouring corner the output took instead, either such a segment or one that ends on a grid
-   * line would select other cells on the output than it burned.
-   *
-   * <p>So the window starts a cell earlier instead. The output stays on the reference grid, with a
-   * first row or column that the geometry does not reach.
-   */
-  private static ReferencedEnvelope startOnStorableLines(
-      ReferencedEnvelope window, ReferenceGrid grid) {
-    double[] metadata = grid.metadata;
-    boolean bottomUp = metadata[5] > 0;
-    double firstY = bottomUp ? window.getMinY() : window.getMaxY();
-    long column = Math.round((window.getMinX() - metadata[0]) / metadata[4]);
-    long row = Math.round((firstY - metadata[1]) / metadata[5]);
-    long storableColumn = storableLine(column, metadata[4], grid.originX);
-    long storableRow = storableLine(row, metadata[5], grid.originY);
-    if (storableColumn == column && storableRow == row) {
-      return window;
-    }
-    double minX =
-        storableColumn == column
-            ? window.getMinX()
-            : toWorldCoordinate(storableColumn, metadata[4], metadata[0]);
-    double y =
-        storableRow == row ? firstY : toWorldCoordinate(storableRow, metadata[5], metadata[1]);
-    return new ReferencedEnvelope(
-        minX,
-        window.getMaxX(),
-        bottomUp ? y : window.getMinY(),
-        bottomUp ? window.getMaxY() : y,
-        window.getCoordinateReferenceSystem());
-  }
-
-  /**
-   * The last grid line at or before the given one, in pixel order, that a stored raster can start
-   * on. A line that is not a double is left as it is: the raster's corner is not a short decimal
-   * then, and no line of its grid is one. Line 0 is the raster's own origin.
-   */
-  private static long storableLine(long index, double scale, BigDecimal origin) {
-    while (index > 0) {
-      BigDecimal line = gridLine(index, scale, origin);
-      double corner = line.doubleValue();
-      boolean lineIsDouble = BigDecimal.valueOf(corner).compareTo(line) == 0;
-      if (!lineIsDouble || storedCorner(corner, scale) == corner) {
-        break;
-      }
-      index--;
-    }
-    return index;
   }
 
   /**
