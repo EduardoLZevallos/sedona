@@ -32,6 +32,7 @@ import java.io.Serializable;
 import java.net.URI;
 import javax.media.jai.RenderedImageAdapter;
 import org.apache.sedona.common.raster.DeepCopiedRenderedImage;
+import org.apache.sedona.common.utils.RasterUtils;
 import org.geotools.api.coverage.SampleDimensionType;
 import org.geotools.api.referencing.operation.MathTransform;
 import org.geotools.coverage.GridSampleDimension;
@@ -47,6 +48,17 @@ public class Serde {
   private Serde() {}
 
   private static final byte[] SAMPLE_DIMENSION_OVERRIDE_TRAILER_MAGIC = {'N', 'D', 'O', '1'};
+
+  /**
+   * Marks the optional trailer with the transform of the raster's corner. It follows the image and
+   * the sample-dimension trailer, and is written only for a raster whose corner does not come back
+   * from its cell-centre transform, see {@link RasterUtils#cornerNotGivenByCentre}. Readers that do
+   * not know it stop before it.
+   */
+  private static final byte[] CORNER_TRAILER_MAGIC = {'C', 'R', 'N', '1'};
+
+  /** The magic of the corner trailer and the six doubles of an affine transform. */
+  private static final int CORNER_TRAILER_LENGTH = CORNER_TRAILER_MAGIC.length + 6 * 8;
 
   /** URIs are not serializable. We need to provide a custom serializer */
   private static class URISerializer extends Serializer<java.net.URI> {
@@ -95,6 +107,8 @@ public class Serde {
     // cached serializer to speed up the serialization and reuse CRS on deserialization.
     public GridEnvelope2D gridEnvelope2D;
     public MathTransform gridToCRS;
+    // The transform of the corner when gridToCRS, the cell centre, does not give it back, or null.
+    public AffineTransform2D cornerToCRS;
     public byte[] serializedCRS;
 
     public GridSampleDimension[] bands;
@@ -102,7 +116,8 @@ public class Serde {
 
     public GridCoverage2D restore() {
       GridGeometry2D gridGeometry =
-          new GridGeometry2D(gridEnvelope2D, gridToCRS, CRSSerializer.deserialize(serializedCRS));
+          RasterUtils.gridGeometry(
+              gridEnvelope2D, gridToCRS, cornerToCRS, CRSSerializer.deserialize(serializedCRS));
       return new GridCoverageFactory().create(name, image, gridGeometry, bands, null, null);
     }
 
@@ -128,6 +143,10 @@ public class Serde {
         gridSampleDimensionSerializer.write(kryo, output, band);
       }
       image.write(kryo, output);
+      if (cornerToCRS != null) {
+        output.writeBytes(CORNER_TRAILER_MAGIC);
+        affineTransform2DSerializer.write(kryo, output, cornerToCRS);
+      }
     }
 
     @Override
@@ -149,6 +168,7 @@ public class Serde {
       image.read(kryo, input);
 
       int[] metadataOverrideFlags = readSampleDimensionOverrideTrailer(input, bandCount);
+      cornerToCRS = readCornerTrailer(kryo, input);
       // The nodata value each band declares can only be encoded once the pixels it describes are
       // known, since it has to be wrapped as a Number of their type. Python writers replay the
       // source raster's category blobs while declaring a different nodata, and may also widen the
@@ -190,6 +210,21 @@ public class Serde {
       }
       return metadataOverrideFlags;
     }
+
+    /** Read the optional corner trailer, see {@link #CORNER_TRAILER_MAGIC}, or return null. */
+    private static AffineTransform2D readCornerTrailer(Kryo kryo, Input input) {
+      int trailerStart = input.position();
+      if (input.limit() - trailerStart < CORNER_TRAILER_LENGTH) {
+        return null;
+      }
+      for (byte expected : CORNER_TRAILER_MAGIC) {
+        if (input.readByte() != expected) {
+          input.setPosition(trailerStart);
+          return null;
+        }
+      }
+      return affineTransform2DSerializer.read(kryo, input, AffineTransform2D.class);
+    }
   }
 
   // A byte reserved for supporting rasters with other storage schemes
@@ -215,6 +250,7 @@ public class Serde {
     state.name = raster.getName();
     state.gridEnvelope2D = gridGeometry.getGridRange2D();
     state.gridToCRS = gridGeometry.getGridToCRS2D();
+    state.cornerToCRS = RasterUtils.cornerNotGivenByCentre(gridGeometry);
     state.serializedCRS = CRSSerializer.serialize(gridGeometry.getCoordinateReferenceSystem());
     state.bands = raster.getSampleDimensions();
     state.image = deepCopiedRenderedImage;

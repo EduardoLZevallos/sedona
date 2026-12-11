@@ -42,7 +42,6 @@ import org.geotools.api.referencing.crs.CRSFactory;
 import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
 import org.geotools.api.referencing.datum.PixelInCell;
 import org.geotools.api.referencing.operation.MathTransform;
-import org.geotools.api.referencing.operation.MathTransform2D;
 import org.geotools.api.referencing.operation.TransformException;
 import org.geotools.coverage.CoverageFactoryFinder;
 import org.geotools.coverage.GridSampleDimension;
@@ -274,14 +273,21 @@ public class RasterEditors {
 
   private static GridCoverage2D replaceCrs(GridCoverage2D raster, CoordinateReferenceSystem crs) {
     GridCoverageFactory gridCoverageFactory = CoverageFactoryFinder.getGridCoverageFactory(null);
-    MathTransform2D transform = raster.getGridGeometry().getGridToCRS2D();
+    GridGeometry2D gridGeometry = raster.getGridGeometry();
+    // Rebuilt from the cell centre alone, the grid could report another corner, see
+    // RasterUtils.cornerNotGivenByCentre.
+    GridGeometry2D withCrs =
+        RasterUtils.gridGeometry(
+            gridGeometry.getGridRange2D(),
+            gridGeometry.getGridToCRS2D(),
+            RasterUtils.cornerNotGivenByCentre(gridGeometry),
+            crs);
     Map<?, ?> properties = raster.getProperties();
     GridCoverage[] sources = raster.getSources().toArray(new GridCoverage[0]);
     return gridCoverageFactory.create(
         raster.getName().toString(),
         raster.getRenderedImage(),
-        crs,
-        transform,
+        withCrs,
         raster.getSampleDimensions(),
         sources,
         properties);

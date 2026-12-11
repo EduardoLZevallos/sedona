@@ -40,6 +40,12 @@ class RasterTypes:
 
 
 _SAMPLE_DIMENSION_OVERRIDE_TRAILER_MAGIC = b"NDO1"
+# Optional trailer with the transform of the raster's corner, after the
+# sample-dimension trailer. It is written only when the corner does not come back
+# from the cell-centre transform: rebuilt from the centre 0.15000000000000002, the
+# corner 0.1 with a pixel size of 0.1 would be 0.10000000000000002 (GH-3584).
+_CORNER_TRAILER_MAGIC = b"CRN1"
+_CORNER_TRAILER_LENGTH = len(_CORNER_TRAILER_MAGIC) + 6 * 8
 
 
 def deserialize(buf: Union[bytearray, bytes]) -> Optional[SedonaRaster]:
@@ -54,9 +60,7 @@ def deserialize(buf: Union[bytearray, bytes]) -> Optional[SedonaRaster]:
 def _deserialize(bio: BytesIO, raster_type: int) -> SedonaRaster:
     name = _read_utf8_string(bio)
     width, height, x, y = _read_grid_envelope(bio)
-    affine_trans = _read_affine_transformation(bio)
-    affine_trans = affine_trans.translate(x, y)
-    affine_trans = affine_trans.with_anchor(PixelAnchor.UPPER_LEFT)
+    centre_affine = _read_affine_transformation(bio)
     crs_wkt = _read_crs_wkt(bio)
     bands_meta, category_blobs = _read_sample_dimensions(bio)
     if raster_type == RasterTypes.IN_DB:
@@ -64,6 +68,14 @@ def _deserialize(bio: BytesIO, raster_type: int) -> SedonaRaster:
         metadata_override_flags = _read_sample_dimension_override_trailer(
             bio, len(bands_meta)
         )
+        corner_affine = _read_corner_trailer(bio)
+        if corner_affine is None:
+            # The corner is derived from the cell centre, as the JVM derives it.
+            affine_trans = centre_affine.translate(x, y).with_anchor(
+                PixelAnchor.UPPER_LEFT
+            )
+        else:
+            affine_trans = corner_affine.translate(x, y)
         raster = InDbSedonaRaster(
             width, height, bands_meta, affine_trans, crs_wkt, awt_raster
         )
@@ -133,6 +145,36 @@ def _read_sample_dimension_override_trailer(bio: BytesIO, num_bands: int) -> Lis
         bio.seek(trailer_start)
         return [0] * num_bands
     return list(flags)
+
+
+def _read_corner_trailer(bio: BytesIO) -> Optional[AffineTransform]:
+    """Read the optional corner trailer, or return None if there is none."""
+    trailer_start = bio.tell()
+    trailer = bio.read(_CORNER_TRAILER_LENGTH)
+    if (
+        len(trailer) != _CORNER_TRAILER_LENGTH
+        or trailer[: len(_CORNER_TRAILER_MAGIC)] != _CORNER_TRAILER_MAGIC
+    ):
+        bio.seek(trailer_start)
+        return None
+    scale_x, skew_y, skew_x, scale_y, ip_x, ip_y = struct.unpack(
+        "=dddddd", trailer[len(_CORNER_TRAILER_MAGIC) :]
+    )
+    return AffineTransform(
+        scale_x, skew_y, skew_x, scale_y, ip_x, ip_y, PixelAnchor.UPPER_LEFT
+    )
+
+
+def _matrix(affine: AffineTransform) -> Tuple[float, ...]:
+    """Return the six numbers of an affine transform."""
+    return (
+        affine.scale_x,
+        affine.skew_y,
+        affine.skew_x,
+        affine.scale_y,
+        affine.ip_x,
+        affine.ip_y,
+    )
 
 
 def _read_awt_raster(bio: BytesIO) -> Tuple[AWTRaster, bytes, bytes]:
@@ -400,6 +442,14 @@ def serialize(raster: "InDbSedonaRaster") -> Optional[bytes]:
     if any(raster._sample_dimension_override_flags):
         bio.write(_SAMPLE_DIMENSION_OVERRIDE_TRAILER_MAGIC)
         bio.write(bytes(raster._sample_dimension_override_flags))
+
+    # 14. Optional corner trailer, when a reader would derive another corner from the
+    # cell-centre transform written above.
+    corner_affine = raster.affine_trans.with_anchor(PixelAnchor.UPPER_LEFT)
+    derived = center_affine.with_anchor(PixelAnchor.UPPER_LEFT)
+    if _matrix(derived) != _matrix(corner_affine):
+        bio.write(_CORNER_TRAILER_MAGIC)
+        bio.write(struct.pack("=dddddd", *_matrix(corner_affine)))
 
     return bio.getvalue()
 
