@@ -1525,4 +1525,18 @@ public class RasterPredicatesTest extends RasterTestBase {
       Assert.assertTrue("" + srid, RasterPredicates.rsIntersects(world, past));
     }
   }
+
+  @Test
+  public void testIntersectsGivesTheSameAnswerAfterSerialization() throws Exception {
+    // The example of #3584: the left edge of this raster moved from 0.1 to 0.10000000000000002
+    // when it was serialized, so a point on the edge intersected it before and not after.
+    GridCoverage2D made =
+        RasterConstructors.makeEmptyRaster(1, "d", 5, 5, 0.1, 5, 0.1, -1, 0, 0, 0);
+    GridCoverage2D stored = Serde.deserialize(Serde.serialize(made));
+    Geometry point = new WKTReader().read("POINT (0.1 3.5)");
+    Assert.assertTrue(RasterPredicates.rsIntersects(made, point));
+    Assert.assertTrue(RasterPredicates.rsIntersects(stored, point));
+    Assert.assertTrue(RasterPredicates.rsIntersects(stored, made));
+    Assert.assertTrue(RasterPredicates.rsContains(stored, made));
+  }
 }

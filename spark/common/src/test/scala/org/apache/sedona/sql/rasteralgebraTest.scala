@@ -2022,6 +2022,24 @@ class rasteralgebraTest extends TestBaseScala with BeforeAndAfter with GivenWhen
       }
     }
 
+    it("Passed RS_UpperLeftY and RS_UpperLeftX keep the corner of a raster after a shuffle") {
+      // The examples of #3584: once serialized, these rasters reported 0.10000000000000002 for
+      // the corner 0.1. The shuffle serializes the raster column.
+      for ((made, expected) <- Seq(
+          ("RS_MakeEmptyRaster(1, 'd', 6, 6, 0D, 0.1D, 1D, 0.1D, 0D, 0D, 0)", (0.0, 0.1)),
+          ("RS_MakeEmptyRaster(1, 'd', 5, 5, 0.1D, 5D, 0.1D, -1D, 0D, 0D, 0)", (0.1, 5.0)))) {
+        for (shuffled <- Seq(false, true)) {
+          var rasters = sparkSession.sql(s"SELECT $made AS r")
+          if (shuffled) rasters = rasters.repartition(1)
+          val row = rasters.selectExpr("RS_UpperLeftX(r)", "RS_UpperLeftY(r)").first()
+          assertEquals(
+            s"$made shuffled=$shuffled",
+            expected,
+            (row.getDouble(0), row.getDouble(1)))
+        }
+      }
+    }
+
     it("Passed RS_ZonalStats and RS_Clip at the edge of a raster that does not keep its corner") {
       // Made with its left edge at 0.1, this raster reports 0.10000000000000002 once it has been
       // serialized, and that is where its pixels start. A point at 0.1 is on the convex hull of

@@ -1713,6 +1713,28 @@ public class RasterizationTest extends RasterTestBase {
   }
 
   @Test
+  public void testLineOnARowLineBurnsTheSameRowBeforeAndAfterSerialization() throws Exception {
+    // The example of #3584. Made with its corner at 0.1 and a pixel size of 0.1, the raster has
+    // y = 0.3 on its row line 2. The line on it burns row 2, and keeps burning row 2 once the
+    // raster has been serialized, because the raster keeps its corner.
+    Geometry line = wktReader.read("LINESTRING (1.2 0.3, 4.5 0.3)");
+    GridCoverage2D made = RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0, 0.1, 1, 0.1, 0, 0, 0);
+    GridCoverage2D stored = serialized(made);
+    Assert.assertEquals(0.1, RasterAccessors.getUpperLeftY(stored), 0d);
+    double[] row2 = new double[36];
+    Arrays.fill(row2, 2 * 6 + 1, 2 * 6 + 5, 1);
+    for (boolean allTouched : new boolean[] {false, true}) {
+      String label = "allTouched=" + allTouched;
+      Assert.assertArrayEquals(label, row2, burn(line, made, allTouched), 0d);
+      Assert.assertArrayEquals(label, row2, burn(line, stored, allTouched), 0d);
+      Assert.assertEquals(
+          label,
+          Double.valueOf(4),
+          RasterBandAccessors.getZonalStats(stored, line, 1, "count", allTouched, false));
+    }
+  }
+
+  @Test
   public void testGeometryAtTheEdgeOfARasterThatDoesNotKeepItsCorner() throws Exception {
     // Made with its left edge at 0.1, this raster reports 0.10000000000000002 once it has been
     // serialized, and that is where its cells start whether it has been serialized or not. A point
