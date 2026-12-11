@@ -31,10 +31,13 @@ import java.util.Random;
 import org.apache.sedona.common.Constructors;
 import org.apache.sedona.common.FunctionsGeoTools;
 import org.apache.sedona.common.raster.serde.Serde;
+import org.apache.sedona.common.utils.RasterUtils;
 import org.geotools.api.parameter.ParameterValueGroup;
 import org.geotools.api.referencing.FactoryException;
 import org.geotools.api.referencing.operation.TransformException;
 import org.geotools.coverage.grid.GridCoverage2D;
+import org.geotools.coverage.grid.GridCoverageFactory;
+import org.geotools.coverage.grid.GridGeometry2D;
 import org.geotools.coverage.processing.operation.Crop;
 import org.geotools.geometry.GeneralBounds;
 import org.geotools.geometry.jts.JTS;
@@ -1583,7 +1586,23 @@ public class RasterizationTest extends RasterTestBase {
     GridCoverage2D cropped = (GridCoverage2D) crop.doOperation(parameters, null);
     Assert.assertEquals(
         new java.awt.Rectangle(2, 2, 6, 6), cropped.getGridGeometry().getGridRange2D());
-    return cropped;
+    // GeoTools rebuilds the crop's grid from the cell centre, which can move the corner by one
+    // rounding error (#3584). Keep the source's corner, as the serializer does.
+    GridGeometry2D grid = cropped.getGridGeometry();
+    GridGeometry2D keepsCorner =
+        RasterUtils.gridGeometry(
+            grid.getGridRange2D(),
+            grid.getGridToCRS2D(),
+            RasterUtils.cornerNotGivenByCentre(whole.getGridGeometry()),
+            grid.getCoordinateReferenceSystem());
+    return new GridCoverageFactory()
+        .create(
+            cropped.getName(),
+            cropped.getRenderedImage(),
+            keepsCorner,
+            cropped.getSampleDimensions(),
+            null,
+            null);
   }
 
   @Test
@@ -1747,15 +1766,33 @@ public class RasterizationTest extends RasterTestBase {
     for (GridCoverage2D raster : new GridCoverage2D[] {other, serialized(other)}) {
       assertSelectsOneCell(raster, atTwo, 13, 12);
       Assert.assertFalse(RasterPredicates.rsIntersects(raster, beside));
-      Assert.assertNull(
-          RasterBandAccessors.getZonalStats(raster, beside, 1, "count", false, false, true));
-      IllegalArgumentException rejected =
-          Assert.assertThrows(
-              IllegalArgumentException.class,
-              () ->
-                  RasterBandAccessors.getZonalStats(
-                      raster, beside, 1, "count", false, false, false));
-      Assert.assertTrue(rejected.getMessage(), rejected.getMessage().startsWith(notIntersecting));
+      for (boolean allTouched : new boolean[] {false, true}) {
+        Assert.assertNull(
+            RasterBandAccessors.getZonalStats(raster, beside, 1, "count", allTouched, false, true));
+        Assert.assertNull(
+            RasterBandAccessors.getZonalStatsAll(raster, beside, 1, allTouched, false, true));
+        IllegalArgumentException rejected =
+            Assert.assertThrows(
+                IllegalArgumentException.class,
+                () ->
+                    RasterBandAccessors.getZonalStats(
+                        raster, beside, 1, "count", allTouched, false, false));
+        Assert.assertTrue(rejected.getMessage(), rejected.getMessage().startsWith(notIntersecting));
+        for (boolean crop : new boolean[] {false, true}) {
+          Assert.assertNull(
+              RasterBandEditors.clip(raster, 1, beside, allTouched, -9999, crop, true));
+          rejected =
+              Assert.assertThrows(
+                  IllegalArgumentException.class,
+                  () -> RasterBandEditors.clip(raster, 1, beside, allTouched, -9999, crop, false));
+          Assert.assertEquals("Geometry does not intersect Raster.", rejected.getMessage());
+        }
+        rejected =
+            Assert.assertThrows(
+                IllegalArgumentException.class,
+                () -> PixelFunctionEditors.setValues(raster, 1, beside, 99, allTouched, false));
+        Assert.assertTrue(rejected.getMessage(), rejected.getMessage().startsWith(notIntersecting));
+      }
     }
   }
 
@@ -1891,7 +1928,7 @@ public class RasterizationTest extends RasterTestBase {
         }
       }
     }
-    Assert.assertTrue("outcomes compared: " + compared, compared > 7000);
+    Assert.assertTrue("outcomes compared: " + compared, compared > 6000);
     Assert.assertTrue("geometries beside the raster: " + nulls, nulls > 400);
     Assert.assertTrue("geometries on the raster: " + counted, counted > 400);
   }

@@ -51,7 +51,7 @@ The output is on the grid of `raster`. It has the same pixel size. With `useGeom
 
 When the upper-left corner and the pixel size of `raster` are short decimals, such as `0.6` and `0.1`, its grid lines are doubles, and the grid lines of a cropped output are exactly the same. For most rasters read from files they are not: with a pixel size of one arc second, `0.0002777777777777778`, no grid line is a double. The origin of a cropped output is then the double next to the grid line, less than a unit in the last place away from it, and so are its other grid lines. A coordinate that close to a grid line, such as a pixel corner computed from the raster's origin and pixel size, can select the neighbouring pixel on the cropped output. Use `useGeometryExtent=false` when the output is to be used as a reference raster for such coordinates.
 
-A raster keeps its upper-left corner when it is stored, as it is when it passes from one step of a query to the next. So a geometry selects the same pixels on a raster made in the same expression and on the same raster read from an earlier step. For example, a raster made with the corner `0.1` and a pixel size of `0.1` has the coordinate `0.3` on a grid line in both cases.
+A raster keeps its upper-left corner when it is stored, as it is when it passes from one step of a query to the next. So a geometry selects the same pixels on a raster made in the same expression and on the same raster read from an earlier step. For example, a raster made with the corner `0.1` and a pixel size of `0.1` has the coordinate `0.3` on a grid line in both cases. A raster stored by an earlier Sedona version does not have its corner stored, and reports the corner computed from its cell centre, for example `0.10000000000000002`.
 
 Format:
 
