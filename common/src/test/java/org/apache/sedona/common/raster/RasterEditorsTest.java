@@ -4279,6 +4279,24 @@ public class RasterEditorsTest extends RasterTestBase {
   }
 
   @Test
+  public void testSetSridAndSetCrsKeepTheCorner() throws FactoryException {
+    // Rebuilding the grid from the cell-centre transform alone moved this corner to
+    // 0.10000000000000002 (#3584).
+    GridCoverage2D raster =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, 0.1, 0.1, 0.1, 0, 0, 0);
+    double[] metadata = Arrays.copyOf(RasterAccessors.metadata(raster), 8);
+    GridCoverage2D[] results = {
+      RasterEditors.setSrid(raster, 4326),
+      RasterEditors.setSrid(raster, 0),
+      RasterEditors.setCrs(raster, "EPSG:3857")
+    };
+    for (GridCoverage2D result : results) {
+      Assert.assertArrayEquals(metadata, Arrays.copyOf(RasterAccessors.metadata(result), 8), 0d);
+      assertEquals(raster.getEnvelope2D().getMinY(), result.getEnvelope2D().getMinY(), 0d);
+    }
+  }
+
+  @Test
   public void testSetCrsWithEpsgCode() throws FactoryException {
     GridCoverage2D raster = RasterConstructors.makeEmptyRaster(1, 10, 10, 0, 0, 1);
     assertEquals(0, RasterAccessors.srid(raster));

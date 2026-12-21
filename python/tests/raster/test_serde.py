@@ -258,6 +258,56 @@ class TestRasterSerde(TestBase):
         round_tripped.close()
         original.close()
 
+    def test_corner_survives_jvm_and_python_round_trips(self):
+        """A raster made with the corner 0.1 and a pixel size of 0.1 keeps that corner (#3584).
+
+        Rebuilt from its cell centre, 0.15000000000000002, the corner would be
+        0.10000000000000002.
+        """
+        from sedona.spark.raster import raster_serde
+
+        made = "RS_MakeEmptyRaster(1, 'd', 6, 6, 0, 0.1, 1, 0.1, 0, 0, 0)"
+        original = self.spark.sql(f"SELECT {made} AS raster").first()["raster"]
+        assert original.affine_trans.ip_x == 0.0
+        assert original.affine_trans.ip_y == 0.1
+
+        serialized = raster_serde.serialize(original)
+        round_tripped = raster_serde.deserialize(serialized)
+        assert round_tripped.affine_trans.ip_y == 0.1
+        assert raster_serde.serialize(round_tripped) == serialized
+
+        # Bytes without the corner, as older writers produce them, still read: the
+        # corner is then derived from the cell centre, as before.
+        assert serialized[-52:-48] == b"CRN1"
+        without_corner = raster_serde.deserialize(serialized[:-52])
+        assert without_corner.affine_trans.ip_y == 0.10000000000000002
+        without_corner.close()
+
+        @udf(returnType=RasterType())
+        def identity(raster):
+            return raster
+
+        corner = (
+            self.spark.sql(f"SELECT {made} AS raster")
+            .select(identity(col("raster")).alias("raster"))
+            .selectExpr("RS_UpperLeftX(raster)", "RS_UpperLeftY(raster)")
+            .first()
+        )
+        assert (corner[0], corner[1]) == (0.0, 0.1)
+
+        round_tripped.close()
+        original.close()
+
+    def test_raster_whose_corner_survives_gets_no_corner_trailer(self):
+        from sedona.spark.raster import raster_serde
+
+        original = self.spark.sql(
+            "SELECT RS_MakeEmptyRaster(1, 'd', 6, 6, 0, 0.7, 1, -0.1, 0, 0, 0) AS raster"
+        ).first()["raster"]
+        serialized = raster_serde.serialize(original)
+        assert serialized[-52:-48] != b"CRN1"
+        original.close()
+
     def test_serialize_preserves_metadata(self):
         """Verify CRS, affine, and dimensions survive serialize round-trip."""
         from sedona.spark.raster import raster_serde

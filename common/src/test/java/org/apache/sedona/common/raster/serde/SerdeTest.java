@@ -23,15 +23,22 @@ import static org.junit.Assert.assertNotNull;
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
+import org.apache.sedona.common.raster.RasterAccessors;
 import org.apache.sedona.common.raster.RasterBandAccessors;
 import org.apache.sedona.common.raster.RasterBandEditors;
 import org.apache.sedona.common.raster.RasterConstructors;
 import org.apache.sedona.common.raster.RasterConstructorsForTesting;
 import org.apache.sedona.common.raster.RasterTestBase;
 import org.apache.sedona.common.utils.RasterUtils;
+import org.geotools.api.metadata.spatial.PixelOrientation;
 import org.geotools.api.referencing.FactoryException;
+import org.geotools.api.referencing.datum.PixelInCell;
 import org.geotools.coverage.grid.GridCoverage2D;
+import org.geotools.coverage.grid.GridCoverageFactory;
+import org.geotools.coverage.grid.GridEnvelope2D;
+import org.geotools.coverage.grid.GridGeometry2D;
 import org.geotools.gce.geotiff.GeoTiffReader;
+import org.geotools.referencing.operation.transform.AffineTransform2D;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -457,6 +464,84 @@ public class SerdeTest extends RasterTestBase {
 
       return new int[] {cmStart, cmEnd};
     }
+  }
+
+  @Test
+  public void testRasterKeepsItsCornerWhenSerialized() throws Exception {
+    // A raster made from its corner gets its cell-centre transform as corner + scale / 2, in
+    // floating point. Rebuilt from that centre alone, the corner would be centre - scale / 2,
+    // which is not always the corner the raster was made with: 0.1 with a pixel size of 0.1 came
+    // back as 0.10000000000000002 (#3584). The examples are those of the issue.
+    double[][] grids = {
+      // upperLeftX, upperLeftY, scaleX, scaleY
+      {0, 0.1, 1, 0.1},
+      {0.1, 5, 0.1, -1},
+      {0.05, 0.05, 0.05, 0.05},
+      {2, 32, 0.1, -0.1},
+      {512, -0.1, 0.1, -0.1},
+      {0.1, 0.1, 0.1, 0.1}
+    };
+    for (double[] grid : grids) {
+      String label = Arrays.toString(grid);
+      GridCoverage2D made =
+          RasterConstructors.makeEmptyRaster(
+              1, "d", 6, 6, grid[0], grid[1], grid[2], grid[3], 0, 0, 0);
+      GridCoverage2D stored = Serde.deserialize(Serde.serialize(made));
+      Assert.assertArrayEquals(
+          label, RasterAccessors.metadata(made), RasterAccessors.metadata(stored), 0d);
+      Assert.assertEquals(
+          label,
+          made.getGridGeometry().getGridToCRS2D(),
+          stored.getGridGeometry().getGridToCRS2D());
+      Assert.assertEquals(label, made.getEnvelope2D(), stored.getEnvelope2D());
+      // Stored a second time, the raster gives the same bytes.
+      Assert.assertArrayEquals(label, Serde.serialize(stored), Serde.serialize(made));
+    }
+  }
+
+  @Test
+  public void testSkewedRasterKeepsItsCornerWhenSerialized() throws Exception {
+    GridCoverage2D made =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, 0.1, 0.1, 0.1, 0.1, 0.05, 0);
+    GridCoverage2D stored = Serde.deserialize(Serde.serialize(made));
+    Assert.assertArrayEquals(RasterAccessors.metadata(made), RasterAccessors.metadata(stored), 0d);
+    Assert.assertEquals(
+        made.getGridGeometry().getGridToCRS2D(PixelOrientation.UPPER_LEFT),
+        stored.getGridGeometry().getGridToCRS2D(PixelOrientation.UPPER_LEFT));
+  }
+
+  @Test
+  public void testRasterMadeFromItsCentreKeepsCentreAndCorner() throws Exception {
+    // A raster can also be made from its cell centre, as tiles and NetCDF rasters are. Its corner
+    // is centre - scale / 2, and that comes back from the centre, so nothing is added to its
+    // bytes: they are the bytes every reader already reads.
+    GridCoverage2D template =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0, 0, 1, 0.1, 0, 0, 0);
+    GridGeometry2D fromCentre =
+        new GridGeometry2D(
+            new GridEnvelope2D(0, 0, 6, 6),
+            PixelInCell.CELL_CENTER,
+            new AffineTransform2D(1, 0, 0, 0.1, 0.5, 0.15),
+            template.getCoordinateReferenceSystem(),
+            null);
+    GridCoverage2D made =
+        new GridCoverageFactory()
+            .create(
+                "fromCentre",
+                template.getRenderedImage(),
+                fromCentre,
+                template.getSampleDimensions(),
+                null,
+                null);
+    GridCoverage2D stored = Serde.deserialize(Serde.serialize(made));
+    Assert.assertEquals(0.09999999999999999, RasterAccessors.getUpperLeftY(made), 0d);
+    Assert.assertArrayEquals(RasterAccessors.metadata(made), RasterAccessors.metadata(stored), 0d);
+    Assert.assertEquals(
+        made.getGridGeometry().getGridToCRS2D(), stored.getGridGeometry().getGridToCRS2D());
+
+    byte[] bytes = Serde.serialize(made);
+    byte[] tail = Arrays.copyOfRange(bytes, bytes.length - 52, bytes.length - 48);
+    Assert.assertFalse(Arrays.equals(new byte[] {'C', 'R', 'N', '1'}, tail));
   }
 
   @Test
