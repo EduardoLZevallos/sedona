@@ -290,6 +290,7 @@ public class RasterBandEditors {
     parameters.parameter(Crop.PARAMNAME_ROI).setValue(geomExtent);
 
     // crop the raster to the geometry extent
+    GridCoverage2D source = raster;
     try {
       raster = (GridCoverage2D) cropObject.doOperation(parameters, null);
     } catch (CannotCropException e) {
@@ -299,6 +300,9 @@ public class RasterBandEditors {
         throw e;
       }
     }
+    // GeoTools rebuilds the grid of the crop from the cell-centre transform alone, which can move
+    // the corner by one rounding error (#3584).
+    raster = RasterUtils.withCornerOf(raster, source);
 
     RenderedImage image = raster.getRenderedImage();
     int minX = image.getMinX();

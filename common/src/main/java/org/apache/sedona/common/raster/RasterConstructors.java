@@ -640,13 +640,13 @@ public class RasterConstructors {
       raster.setSamples(0, 0, widthInPixel, heightInPixel, i, bandValues);
     }
     MathTransform transform = ref.getGridGeometry().getGridToCRS(PixelInCell.CELL_CENTER);
+    // Built from the reference raster's corner when its cell centre does not give it back (#3584).
     GridGeometry2D gridGeometry =
-        new GridGeometry2D(
+        RasterUtils.gridGeometry(
             new GridEnvelope2D(0, 0, widthInPixel, heightInPixel),
-            PixelInCell.CELL_CENTER,
             transform,
-            crs,
-            null);
+            RasterUtils.cornerNotGivenByCentre(ref.getGridGeometry()),
+            crs);
     return RasterUtils.create(raster, gridGeometry, null);
   }
 

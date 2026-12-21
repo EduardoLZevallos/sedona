@@ -28,7 +28,6 @@ import javax.media.jai.RasterFactory;
 import org.apache.sedona.common.utils.ImageUtils;
 import org.apache.sedona.common.utils.RasterUtils;
 import org.geotools.api.metadata.spatial.PixelOrientation;
-import org.geotools.api.referencing.datum.PixelInCell;
 import org.geotools.coverage.GridSampleDimension;
 import org.geotools.coverage.grid.GridCoverage2D;
 import org.geotools.coverage.grid.GridEnvelope2D;
@@ -199,6 +198,8 @@ public class TileGenerator {
     private final boolean padWithNoData;
     private final Double padNoDataValue;
     private final AffineTransform2D affine;
+    // The source's corner transform when its cell centre does not give it back, or null.
+    private final AffineTransform2D corner;
     private final RenderedImage image;
     private final double[] noDataValues;
     private final int imageWidth;
@@ -235,6 +236,7 @@ public class TileGenerator {
       this.padNoDataValue = padNoDataValue;
 
       affine = RasterUtils.getAffineTransform(gridCoverage2D, PixelOrientation.CENTER);
+      corner = RasterUtils.cornerNotGivenByCentre(gridCoverage2D.getGridGeometry());
       image = gridCoverage2D.getRenderedImage();
       noDataValues = new double[bandIndices.length];
       for (int i = 0; i < bandIndices.length; i++) {
@@ -263,15 +265,18 @@ public class TileGenerator {
       int currentTileHeight = padWithNoData ? tileHeight : rectHeight;
       boolean needPadding = padWithNoData && (rectWidth < tileWidth || rectHeight < tileHeight);
 
-      // Create a new affine transformation for this tile
+      // Create a new affine transformation for this tile. When the source keeps a corner that its
+      // cell centre does not give back, the tile is built from that corner, so a tile that starts
+      // at the source's first cell has the source's corner (#3584).
       AffineTransform2D tileAffine = RasterUtils.translateAffineTransform(affine, x0, y0);
+      AffineTransform2D tileCorner =
+          corner == null ? null : RasterUtils.translateAffineTransform(corner, x0, y0);
       GridGeometry2D gridGeometry2D =
-          new GridGeometry2D(
+          RasterUtils.gridGeometry(
               new GridEnvelope2D(0, 0, currentTileWidth, currentTileHeight),
-              PixelInCell.CELL_CENTER,
               tileAffine,
-              gridCoverage2D.getCoordinateReferenceSystem(),
-              null);
+              tileCorner,
+              gridCoverage2D.getCoordinateReferenceSystem());
 
       // Prepare a new image for this tile, and copy the data from the original image
       WritableRaster raster =

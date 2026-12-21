@@ -41,7 +41,6 @@ import org.apache.sedona.common.FunctionsGeoTools;
 import org.apache.sedona.common.raster.RasterAccessors;
 import org.apache.sedona.common.raster.RasterPredicates;
 import org.geotools.api.coverage.SampleDimensionType;
-import org.geotools.api.coverage.grid.GridEnvelope;
 import org.geotools.api.metadata.spatial.PixelOrientation;
 import org.geotools.api.referencing.FactoryException;
 import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
@@ -562,6 +561,39 @@ public class RasterUtils {
       return new GridGeometry2D(range, centre, crs);
     }
     return new GridGeometry2D(range, PixelInCell.CELL_CORNER, corner, crs, null);
+  }
+
+  /**
+   * The raster with the corner of the raster it was made from. GeoTools operations such as {@code
+   * Crop} keep the cell-centre transform of their source, but rebuild the grid from it alone, and
+   * that can move the corner by one rounding error, see {@link #cornerNotGivenByCentre}. This
+   * builds the grid from the source's corner again.
+   *
+   * @param raster the raster made from the source
+   * @param source the source raster
+   * @return the raster with the source's corner, or the raster itself when the source's cell centre
+   *     gives its corner back or the two rasters do not have the same cell-centre transform
+   */
+  public static GridCoverage2D withCornerOf(GridCoverage2D raster, GridCoverage2D source) {
+    AffineTransform2D corner = cornerNotGivenByCentre(source.getGridGeometry());
+    GridGeometry2D grid = raster.getGridGeometry();
+    if (corner == null
+        || !grid.getGridToCRS2D().equals(source.getGridGeometry().getGridToCRS2D())) {
+      return raster;
+    }
+    GridGeometry2D withCorner =
+        gridGeometry(
+            grid.getGridRange2D(),
+            grid.getGridToCRS2D(),
+            corner,
+            grid.getCoordinateReferenceSystem());
+    return gridCoverageFactory.create(
+        raster.getName(),
+        raster.getRenderedImage(),
+        withCorner,
+        raster.getSampleDimensions(),
+        null,
+        raster.getProperties());
   }
 
   private static double[] matrix(AffineTransform transform) {
@@ -1098,10 +1130,16 @@ public class RasterUtils {
       GridGeometry2D gridGeometry = raster.getGridGeometry();
       AffineTransform2D transform = (AffineTransform2D) gridGeometry.getGridToCRS2D();
       AffineTransform2D newAffine = RasterUtils.translateAffineTransform(transform, minX, minY);
-      GridEnvelope newGridEnvelope = new GridEnvelope2D(0, 0, width, height);
+      // Built from the raster's corner when its cell centre does not give it back (#3584).
+      AffineTransform2D corner = cornerNotGivenByCentre(gridGeometry);
+      AffineTransform2D newCorner =
+          corner == null ? null : translateAffineTransform(corner, minX, minY);
       GridGeometry2D newGridGeometry =
-          new GridGeometry2D(
-              newGridEnvelope, newAffine, gridGeometry.getCoordinateReferenceSystem());
+          gridGeometry(
+              new GridEnvelope2D(0, 0, width, height),
+              newAffine,
+              newCorner,
+              gridGeometry.getCoordinateReferenceSystem());
       WritableRaster wr =
           RasterFactory.createBandedRaster(
               sampleModel.getDataType(),

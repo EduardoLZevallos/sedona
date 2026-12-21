@@ -36,8 +36,6 @@ import org.geotools.api.parameter.ParameterValueGroup;
 import org.geotools.api.referencing.FactoryException;
 import org.geotools.api.referencing.operation.TransformException;
 import org.geotools.coverage.grid.GridCoverage2D;
-import org.geotools.coverage.grid.GridCoverageFactory;
-import org.geotools.coverage.grid.GridGeometry2D;
 import org.geotools.coverage.processing.operation.Crop;
 import org.geotools.geometry.GeneralBounds;
 import org.geotools.geometry.jts.JTS;
@@ -1607,22 +1605,8 @@ public class RasterizationTest extends RasterTestBase {
     Assert.assertEquals(
         new java.awt.Rectangle(2, 2, 6, 6), cropped.getGridGeometry().getGridRange2D());
     // GeoTools rebuilds the crop's grid from the cell centre, which can move the corner by one
-    // rounding error (#3584). Keep the source's corner, as the serializer does.
-    GridGeometry2D cropGrid = cropped.getGridGeometry();
-    GridGeometry2D keepsCorner =
-        RasterUtils.gridGeometry(
-            cropGrid.getGridRange2D(),
-            cropGrid.getGridToCRS2D(),
-            RasterUtils.cornerNotGivenByCentre(whole.getGridGeometry()),
-            cropGrid.getCoordinateReferenceSystem());
-    return new GridCoverageFactory()
-        .create(
-            cropped.getName(),
-            cropped.getRenderedImage(),
-            keepsCorner,
-            cropped.getSampleDimensions(),
-            null,
-            null);
+    // rounding error (#3584). RS_Clip builds the grid from the source's corner again, as this does.
+    return RasterUtils.withCornerOf(cropped, whole);
   }
 
   @Test
