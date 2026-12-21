@@ -1446,6 +1446,26 @@ public class RasterizationTest extends RasterTestBase {
   }
 
   @Test
+  public void testTileSelectsTheCellsOfItsSource() throws Exception {
+    // A tile that starts at its source's first cell is on its source's grid, so a geometry on a
+    // grid line selects the same cells of the tile and of the source. Rebuilt from the cell-centre
+    // transform alone, the corner of this raster moves by one rounding error (#3584).
+    GridCoverage2D raster =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, -0.1, 0.1, -0.1, 0, 0, 0);
+    GridCoverage2D tile = RasterConstructors.rsTile(raster, 6, 6)[0];
+    String[] wkts = {
+      "LINESTRING (0.12 -0.3, 0.55 -0.3)", // on row line 2
+      "LINESTRING (0.3 -0.12, 0.3 -0.55)", // on column line 2
+      "POINT (0.3 -0.3)"
+    };
+    for (String wkt : wkts) {
+      Geometry geom = Constructors.geomFromWKT(wkt, 0);
+      assertSameBurn(raster, tile, geom);
+      assertSameBurn(raster, serialized(tile), geom);
+    }
+  }
+
+  @Test
   public void testGeoToolsCropSelectsTheCellsOfItsSource() throws Exception {
     // A crop is a part of its source's grid, so a geometry selects, through the crop, the cells of
     // the crop that it selects on the source, and RS_ZonalStats reads their values. The grids here

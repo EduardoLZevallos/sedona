@@ -40,6 +40,7 @@ import java.util.Set;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.sedona.common.Constructors;
 import org.apache.sedona.common.FunctionsGeoTools;
+import org.apache.sedona.common.raster.serde.Serde;
 import org.apache.sedona.common.utils.RasterUtils;
 import org.geotools.api.coverage.SampleDimensionType;
 import org.geotools.api.geometry.Position;
@@ -1748,5 +1749,36 @@ public class RasterConstructorsTest extends RasterTestBase {
     // Without an explicit value the band still has no nodata value to inherit
     GridCoverage2D[] inherited = RasterConstructors.rsTile(raster, null, 4, 4, true, null);
     assertNull(RasterBandAccessors.getBandNoDataValue(inherited[3], 1));
+  }
+
+  @Test
+  public void testTilesKeepTheCornerOfTheirSource() throws Exception {
+    // Rebuilt from the cell-centre transform alone, the corner of this raster moves by one
+    // rounding error (#3584). A tile that starts at the raster's first column or row keeps the
+    // raster's corner on that axis, also when it is serialized.
+    GridCoverage2D raster =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, -0.1, 0.1, -0.1, 0, 0, 0);
+    double upperLeftX = RasterAccessors.getUpperLeftX(raster);
+    double upperLeftY = RasterAccessors.getUpperLeftY(raster);
+    GridCoverage2D[] tiles = RasterConstructors.rsTile(raster, 4, 4);
+    GridCoverage2D first = tiles[0];
+    for (GridCoverage2D tile :
+        new GridCoverage2D[] {first, Serde.deserialize(Serde.serialize(first))}) {
+      assertEquals(upperLeftX, RasterAccessors.getUpperLeftX(tile), 0d);
+      assertEquals(upperLeftY, RasterAccessors.getUpperLeftY(tile), 0d);
+    }
+    // tiles[1] starts at column 4 of row 0, and tiles[2] at row 4 of column 0.
+    assertEquals(upperLeftY, RasterAccessors.getUpperLeftY(tiles[1]), 0d);
+    assertEquals(upperLeftX, RasterAccessors.getUpperLeftX(tiles[2]), 0d);
+  }
+
+  @Test
+  public void testMakeNonEmptyRasterKeepsTheCornerOfTheReferenceRaster() throws Exception {
+    // Rebuilt from the cell-centre transform alone, the corner of this raster moves by one
+    // rounding error (#3584).
+    GridCoverage2D ref =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, -0.1, 0.1, -0.1, 0, 0, 0);
+    GridCoverage2D raster = RasterConstructors.makeNonEmptyRaster(ref, "d", new double[36]);
+    assertArrayEquals(RasterAccessors.metadata(ref), RasterAccessors.metadata(raster), 0d);
   }
 }

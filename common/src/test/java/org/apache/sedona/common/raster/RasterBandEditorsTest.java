@@ -378,6 +378,34 @@ public class RasterBandEditorsTest extends RasterTestBase {
   }
 
   @Test
+  public void testClipWithCropKeepsTheCornerOfItsSource() throws Exception {
+    // GeoTools rebuilds the grid of a crop from the cell-centre transform alone, and then the
+    // corner of this raster moves by one rounding error (#3584). A crop that starts at the
+    // raster's first column or row keeps the raster's corner on that axis.
+    GridCoverage2D raster =
+        RasterConstructors.makeEmptyRaster(1, "d", 6, 6, 0.1, -0.1, 0.1, -0.1, 0, 0, 0);
+    double upperLeftX = RasterAccessors.getUpperLeftX(raster);
+    double upperLeftY = RasterAccessors.getUpperLeftY(raster);
+
+    // Cells 0 to 2 on both axes.
+    Geometry firstCells =
+        Constructors.geomFromWKT(
+            "POLYGON ((0.12 -0.12, 0.38 -0.12, 0.38 -0.38, 0.12 -0.38, 0.12 -0.12))", 0);
+    GridCoverage2D first = RasterBandEditors.clip(raster, 1, firstCells, false, -1, true);
+    assertEquals(upperLeftX, RasterAccessors.getUpperLeftX(first), 0d);
+    assertEquals(upperLeftY, RasterAccessors.getUpperLeftY(first), 0d);
+
+    // Columns 2 and 3 of rows 0 to 2. This crop does not start at grid cell 0, so it is moved
+    // there.
+    Geometry laterColumns =
+        Constructors.geomFromWKT(
+            "POLYGON ((0.32 -0.12, 0.48 -0.12, 0.48 -0.38, 0.32 -0.38, 0.32 -0.12))", 0);
+    GridCoverage2D moved = RasterBandEditors.clip(raster, 1, laterColumns, false, -1, true);
+    assertTrue(RasterAccessors.getUpperLeftX(moved) > upperLeftX);
+    assertEquals(upperLeftY, RasterAccessors.getUpperLeftY(moved), 0d);
+  }
+
+  @Test
   public void testClipEdgeCase()
       throws FactoryException, TransformException, ParseException, IOException {
     GridCoverage2D raster =
